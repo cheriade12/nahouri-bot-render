@@ -1,0 +1,635 @@
+'use strict';
+
+/**
+ * src/storage/database.js
+ * Nahouri Bot v7.0 — Firebase Firestore
+ * Projet : nahouri-bot-257b8
+ */
+
+const admin  = require('firebase-admin');
+const logger = require('../utils/logger');
+
+let firestore   = null;
+let isConnected = false;
+
+function initFirebase() {
+  if (firestore) return firestore;
+  try {
+    if (admin.apps.length === 0) {
+      const projectId   = process.env.FIREBASE_PROJECT_ID;
+      const clientEmail = process.env.FIREBASE_CLIENT_EMAIL;
+      const privateKey  = process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g, '\n');
+      if (!projectId || !clientEmail || !privateKey) {
+        const missing = [
+          !projectId   && 'FIREBASE_PROJECT_ID',
+          !clientEmail && 'FIREBASE_CLIENT_EMAIL',
+          !privateKey  && 'FIREBASE_PRIVATE_KEY',
+        ].filter(Boolean).join(', ');
+        throw new Error(`Variables Firebase manquantes : ${missing}`);
+      }
+      admin.initializeApp({
+        credential: admin.credential.cert({ projectId, clientEmail, privateKey }),
+      });
+    }
+    firestore   = admin.firestore();
+    isConnected = true;
+    logger.info('✅ Firebase Firestore connectée [nahouri-bot-257b8]');
+  } catch (error) {
+    logger.error(`❌ Firebase initFirebase: ${error.message}`);
+    isConnected = false;
+    firestore   = null;
+  }
+  return firestore;
+}
+
+const db = new Proxy({}, {
+  get(_, prop) {
+    const instance = initFirebase();
+    if (!instance) throw new Error('Firestore non initialisée');
+    return instance[prop];
+  }
+});
+
+async function connectDatabase() {
+  initFirebase();
+  return isConnected;
+}
+
+async function disconnectDatabase() {
+  isConnected = false;
+  firestore   = null;
+  logger.info('🔌 Firebase Firestore déconnectée');
+}
+
+async function countUsers() {
+  const instance = initFirebase();
+  if (!instance) return 0;
+  try {
+    const snap = await instance.collection('users').count().get();
+    return snap.data().count;
+  } catch (e) {
+    logger.error(`[DB] countUsers: ${e.message}`);
+    return 0;
+  }
+}
+
+function _userRef(telegramId) {
+  return initFirebase().collection('users').doc(String(telegramId));
+}
+
+function _uniqueId() {
+  return `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function _startOfMonth() {
+  const now = new Date();
+  return new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+}
+
+// ─── UTILISATEURS ─────────────────────────────────────────────────────────────
+
+async function getUser(telegramId) {
+  const instance = initFirebase();
+  if (!instance) return null;
+  try {
+    const snap = await _userRef(telegramId).get();
+    return snap.exists ? snap.data() : null;
+  } catch (e) {
+    logger.error(`[DB] getUser: ${e.message}`);
+    return null;
+  }
+}
+
+async function updateUser(telegramId, data) {
+  const instance = initFirebase();
+  if (!instance) return null;
+  try {
+    data.updatedAt = Date.now();
+    await _userRef(telegramId).set(data, { merge: true });
+    return await getUser(telegramId);
+  } catch (e) {
+    logger.error(`[DB] updateUser: ${e.message}`);
+    return null;
+  }
+}
+
+async function createUser(telegramId, data) {
+  const instance = initFirebase();
+  if (!instance) return null;
+  try {
+    const existing = await getUser(telegramId);
+    if (existing) return existing;
+    const userData = {
+      telegramId:           String(telegramId),
+      plan:                 'gratuit',
+      language:             'fr',
+      isActive:             false,
+      isBlocked:            false,
+      tradingEnabled:       false,
+      tradingActive:        false,
+      binanceApiKey:        null,
+      binanceSecretKey:     null,
+      binanceConnected:     false,
+      tradingStrategy:      'dca',
+      tradeAmount:          10,
+      stopLoss:             5,
+      takeProfit:           10,
+      tradingPairs:         ['BTC/USDT', 'ETH/USDT'],
+      totalTrades:          0,
+      winningTrades:        0,
+      losingTrades:         0,
+      totalProfit:          0,
+      totalLoss:            0,
+      commissionPaid:       0,
+      onboardingStep:       'prenom',
+      onboardingDone:       false,
+      state:                'WAITING_FIRST_NAME',
+      demoMode:             false,
+      referredBy:           null,
+      affiliateEarned:      0,
+      insuranceActive:      false,
+      poolId:               null,
+      createdAt:            Date.now(),
+      updatedAt:            Date.now(),
+      ...data,
+    };
+    await _userRef(telegramId).set(userData);
+    logger.info(`[DB] 👤 Nouvel utilisateur créé : ${telegramId}`);
+    return userData;
+  } catch (e) {
+    logger.error(`[DB] createUser: ${e.message}`);
+    return null;
+  }
+}
+
+async function saveBinanceKeys(telegramId, apiKey, secretKey) {
+  const { encryptKey } = require('../utils/crypto-utils');
+  const encryptedApiKey    = encryptKey(apiKey);
+  const encryptedSecretKey = encryptKey(secretKey);
+  if (!encryptedApiKey || !encryptedSecretKey) {
+    logger.error('[DB] saveBinanceKeys: échec chiffrement, ENCRYPTION_KEY invalide');
+    return null;
+  }
+  return updateUser(telegramId, {
+    binanceApiKey:    encryptedApiKey,
+    binanceSecretKey: encryptedSecretKey,
+  });
+}
+
+async function updateUserTradingConfig(telegramId, config) {
+  return updateUser(telegramId, config);
+}
+
+// ─── STATS UTILISATEUR ────────────────────────────────────────────────────────
+
+async function getUserStats(telegramId) {
+  const instance = initFirebase();
+  if (!instance) return _emptyStats();
+  try {
+    const user = await getUser(telegramId);
+    if (!user) return _emptyStats();
+    const since = _startOfMonth();
+    const snap  = await instance.collection('trades')
+      .where('status',   '==', 'closed')
+      .where('userId',   '==', String(telegramId))
+      .where('closedAt', '>=', since)
+      .orderBy('closedAt', 'desc')
+      .get();
+    let monthlyProfit = 0, monthlyLoss = 0, monthlyComm = 0;
+    snap.forEach(doc => {
+      const t   = doc.data();
+      const pnl = t.pnlUsdt || t.pnl || 0;
+      if (pnl >= 0) { monthlyProfit += pnl; } else { monthlyLoss += Math.abs(pnl); }
+      monthlyComm += t.commission || 0;
+    });
+    const monthlyGain = monthlyProfit - monthlyLoss;
+    const winRate     = user.totalTrades > 0
+      ? ((user.winningTrades / user.totalTrades) * 100).toFixed(1)
+      : 0;
+    const netProfit = (user.totalProfit || 0) - (user.totalLoss || 0);
+    return {
+      monthlyGain, commissionPaid: user.commissionPaid || 0,
+      monthlyCommission: monthlyComm, totalTrades: user.totalTrades || 0,
+      winningTrades: user.winningTrades || 0, losingTrades: user.losingTrades || 0,
+      winRate, totalProfit: user.totalProfit || 0,
+      totalLoss: user.totalLoss || 0, netProfit,
+    };
+  } catch (e) {
+    logger.error(`[DB] getUserStats: ${e.message}`);
+    return _emptyStats();
+  }
+}
+
+function _emptyStats() {
+  return {
+    monthlyGain: 0, commissionPaid: 0, monthlyCommission: 0,
+    totalTrades: 0, winningTrades:  0, losingTrades: 0,
+    winRate: 0,     totalProfit:    0, totalLoss: 0, netProfit: 0,
+  };
+}
+
+// ─── TRADES ───────────────────────────────────────────────────────────────────
+
+async function saveTrade(tradeData) {
+  const instance = initFirebase();
+  if (!instance) return null;
+  try {
+    const tradeId = _uniqueId();
+    const trade   = {
+      ...tradeData,
+      userId:   String(tradeData.userId || tradeData.telegramId),
+      openedAt: Date.now(),
+      status:   'open',
+    };
+    await instance.collection('trades').doc(tradeId).set(trade);
+    return { id: tradeId, ...trade };
+  } catch (e) {
+    logger.error(`[DB] saveTrade: ${e.message}`);
+    return null;
+  }
+}
+
+async function closeTrade(telegramId, tradeId, closeData) {
+  const instance = initFirebase();
+  if (!instance) return null;
+  try {
+    await instance.collection('trades').doc(tradeId).update({
+      status: 'closed', closedAt: Date.now(), ...closeData,
+    });
+    return true;
+  } catch (e) {
+    logger.error(`[DB] closeTrade: ${e.message}`);
+    return null;
+  }
+}
+
+async function getTrade(tradeId) {
+  const instance = initFirebase();
+  if (!instance) return null;
+  try {
+    const snap = await instance.collection('trades').doc(tradeId).get();
+    return snap.exists ? { id: snap.id, ...snap.data() } : null;
+  } catch (e) {
+    logger.error(`[DB] getTrade: ${e.message}`);
+    return null;
+  }
+}
+
+async function getOpenTrades(telegramId) {
+  const instance = initFirebase();
+  if (!instance) return [];
+  try {
+    const snap = await instance.collection('trades')
+      .where('userId', '==', String(telegramId))
+      .where('status', '==', 'open')
+      .get();
+    return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  } catch (e) {
+    logger.error(`[DB] getOpenTrades: ${e.message}`);
+    return [];
+  }
+}
+
+async function getOpenTradesForUser(telegramId) { return getOpenTrades(telegramId); }
+
+async function getTradeHistory(telegramId, limit = 10) {
+  const instance = initFirebase();
+  if (!instance) return [];
+  try {
+    const snap = await instance.collection('trades')
+      .where('userId', '==', String(telegramId))
+      .where('status', '==', 'closed')
+      .orderBy('closedAt', 'desc')
+      .limit(limit)
+      .get();
+    return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  } catch (e) {
+    logger.error(`[DB] getTradeHistory: ${e.message}`);
+    return [];
+  }
+}
+
+async function getAllClosedTrades(telegramId) {
+  const instance = initFirebase();
+  if (!instance) return [];
+  try {
+    const snap = await instance.collection('trades')
+      .where('userId', '==', String(telegramId))
+      .where('status', '==', 'closed')
+      .orderBy('closedAt', 'desc')
+      .get();
+    return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  } catch (e) {
+    logger.error(`[DB] getAllClosedTrades: ${e.message}`);
+    return [];
+  }
+}
+
+async function updateTradeCommission(tradeId, commission) {
+  const instance = initFirebase();
+  if (!instance) return null;
+  try {
+    await instance.collection('trades').doc(tradeId).update({
+      commission, commissionUpdatedAt: Date.now(),
+    });
+    return true;
+  } catch (e) {
+    logger.error(`[DB] updateTradeCommission: ${e.message}`);
+    return null;
+  }
+}
+
+// ─── COMMISSIONS ──────────────────────────────────────────────────────────────
+
+async function saveCommission(commissionData) {
+  const instance = initFirebase();
+  if (!instance) return null;
+  try {
+    const commId = _uniqueId();
+    const comm   = {
+      ...commissionData,
+      userId:    String(commissionData.userId),
+      timestamp: Date.now(),
+      status:    commissionData.status || 'pending',
+    };
+    await instance.collection('commissions').doc(commId).set(comm);
+    return { id: commId, ...comm };
+  } catch (e) {
+    logger.error(`[DB] saveCommission: ${e.message}`);
+    return null;
+  }
+}
+
+async function getUnpaidCommissions() {
+  const instance = initFirebase();
+  if (!instance) return [];
+  try {
+    const snap = await instance.collection('commissions')
+      .where('status', '!=', 'paid').get();
+    return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  } catch (e) {
+    logger.error(`[DB] getUnpaidCommissions: ${e.message}`);
+    return [];
+  }
+}
+
+async function getCommissionsByPeriod(days = 30) {
+  const instance = initFirebase();
+  if (!instance) return [];
+  try {
+    const since = Date.now() - days * 86400000;
+    const snap  = await instance.collection('commissions')
+      .where('timestamp', '>=', since)
+      .orderBy('timestamp', 'desc')
+      .get();
+    return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  } catch (e) {
+    logger.error(`[DB] getCommissionsByPeriod: ${e.message}`);
+    return [];
+  }
+}
+
+// ─── ABONNEMENTS ──────────────────────────────────────────────────────────────
+
+async function saveSubscription(subData) {
+  const instance = initFirebase();
+  if (!instance) return null;
+  try {
+    const subId = _uniqueId();
+    const sub   = {
+      ...subData,
+      userId:    String(subData.userId),
+      createdAt: Date.now(),
+      status:    'pending',
+    };
+    await instance.collection('payments').doc(subId).set(sub);
+    return { id: subId, ...sub };
+  } catch (e) {
+    logger.error(`[DB] saveSubscription: ${e.message}`);
+    return null;
+  }
+}
+
+async function getPendingSubscriptions() {
+  const instance = initFirebase();
+  if (!instance) return [];
+  try {
+    const snap = await instance.collection('payments')
+      .where('status', '==', 'pending')
+      .orderBy('createdAt', 'desc')
+      .get();
+    return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  } catch (e) {
+    logger.error(`[DB] getPendingSubscriptions: ${e.message}`);
+    return [];
+  }
+}
+
+async function approveSubscription(userId, plan, durationDays = 30) {
+  const expiresAt = Date.now() + durationDays * 86400000;
+  return updateUser(userId, {
+    plan,
+    subscriptionActive:    true,
+    subscriptionStartedAt: Date.now(),
+    subscriptionExpiresAt: expiresAt,
+  });
+}
+
+// ─── RETRAITS v7.0 ────────────────────────────────────────────────────────────
+
+async function saveWithdrawal(withdrawalData) {
+  const instance = initFirebase();
+  if (!instance) return null;
+  try {
+    const wId = _uniqueId();
+    const w   = {
+      ...withdrawalData,
+      telegramId: String(withdrawalData.telegramId),
+      createdAt:  Date.now(),
+      status:     'pending',
+      fee:        parseFloat(process.env.WITHDRAWAL_FEE_USDT) || 1,
+    };
+    await instance.collection('withdrawals').doc(wId).set(w);
+    return { id: wId, ...w };
+  } catch (e) {
+    logger.error(`[DB] saveWithdrawal: ${e.message}`);
+    return null;
+  }
+}
+
+async function updateWithdrawal(withdrawalId, data) {
+  const instance = initFirebase();
+  if (!instance) return null;
+  try {
+    await instance.collection('withdrawals').doc(withdrawalId).update({
+      ...data, updatedAt: Date.now(),
+    });
+    return true;
+  } catch (e) {
+    logger.error(`[DB] updateWithdrawal: ${e.message}`);
+    return null;
+  }
+}
+
+async function getPendingWithdrawals() {
+  const instance = initFirebase();
+  if (!instance) return [];
+  try {
+    const snap = await instance.collection('withdrawals')
+      .where('status', '==', 'pending')
+      .orderBy('createdAt', 'desc')
+      .get();
+    return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  } catch (e) {
+    logger.error(`[DB] getPendingWithdrawals: ${e.message}`);
+    return [];
+  }
+}
+
+// ─── AFFILIATION v7.0 ─────────────────────────────────────────────────────────
+
+async function saveReferral(referrerId, referredId, level) {
+  const instance = initFirebase();
+  if (!instance) return null;
+  try {
+    const id  = _uniqueId();
+    const ref = {
+      referrerId:       String(referrerId),
+      referredId:       String(referredId),
+      level,
+      commissionEarned: 0,
+      createdAt:        Date.now(),
+    };
+    await instance.collection('referrals_v2').doc(id).set(ref);
+    return { id, ...ref };
+  } catch (e) {
+    logger.error(`[DB] saveReferral: ${e.message}`);
+    return null;
+  }
+}
+
+async function getAffiliateStats(telegramId) {
+  const instance = initFirebase();
+  if (!instance) return null;
+  try {
+    const snap = await instance.collection('affiliate_stats')
+      .doc(String(telegramId)).get();
+    return snap.exists ? snap.data() : {
+      pendingPayout: 0, totalEarned: 0,
+      level1Count: 0,   level2Count: 0,
+    };
+  } catch (e) {
+    logger.error(`[DB] getAffiliateStats: ${e.message}`);
+    return null;
+  }
+}
+
+async function updateAffiliateStats(telegramId, data) {
+  const instance = initFirebase();
+  if (!instance) return null;
+  try {
+    await instance.collection('affiliate_stats')
+      .doc(String(telegramId))
+      .set({ ...data, updatedAt: Date.now() }, { merge: true });
+    return true;
+  } catch (e) {
+    logger.error(`[DB] updateAffiliateStats: ${e.message}`);
+    return null;
+  }
+}
+
+// ─── TOURNOIS v7.0 ────────────────────────────────────────────────────────────
+
+async function getTournamentRankings(week) {
+  const instance = initFirebase();
+  if (!instance) return [];
+  try {
+    const snap = await instance.collection('tournament_rankings')
+      .where('week', '==', week)
+      .orderBy('rank', 'asc')
+      .get();
+    return snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  } catch (e) {
+    logger.error(`[DB] getTournamentRankings: ${e.message}`);
+    return [];
+  }
+}
+
+async function saveTournamentEntry(entryData) {
+  const instance = initFirebase();
+  if (!instance) return null;
+  try {
+    const id    = _uniqueId();
+    const entry = { ...entryData, createdAt: Date.now() };
+    await instance.collection('tournament_rankings').doc(id).set(entry);
+    return { id, ...entry };
+  } catch (e) {
+    logger.error(`[DB] saveTournamentEntry: ${e.message}`);
+    return null;
+  }
+}
+
+// ─── PARAMÈTRES GLOBAUX v7.0 ──────────────────────────────────────────────────
+
+const DEFAULT_SETTINGS = {
+  demoOnlyMode: false,
+  promoMode:    false,
+  promoEndDate: null,
+};
+
+let _settingsCache   = null;
+let _settingsCacheTs = 0;
+const SETTINGS_CACHE_TTL = 60 * 1000;
+
+async function getGlobalSettings() {
+  const now = Date.now();
+  if (_settingsCache && (now - _settingsCacheTs) < SETTINGS_CACHE_TTL) {
+    return _settingsCache;
+  }
+  const instance = initFirebase();
+  if (!instance) return DEFAULT_SETTINGS;
+  try {
+    const snap = await instance.collection('settings').doc('global').get();
+    const data = snap.exists ? { ...DEFAULT_SETTINGS, ...snap.data() } : DEFAULT_SETTINGS;
+    _settingsCache   = data;
+    _settingsCacheTs = now;
+    return data;
+  } catch (e) {
+    logger.error(`[DB] getGlobalSettings: ${e.message}`);
+    return DEFAULT_SETTINGS;
+  }
+}
+
+async function updateGlobalSettings(data) {
+  const instance = initFirebase();
+  if (!instance) return null;
+  try {
+    await instance.collection('settings').doc('global').set(
+      { ...data, updatedAt: Date.now() },
+      { merge: true }
+    );
+    _settingsCache   = null;
+    _settingsCacheTs = 0;
+    return await getGlobalSettings();
+  } catch (e) {
+    logger.error(`[DB] updateGlobalSettings: ${e.message}`);
+    return null;
+  }
+}
+
+// ─── EXPORTS ──────────────────────────────────────────────────────────────────
+
+module.exports = {
+  db, connectDatabase, disconnectDatabase, countUsers,
+  getUser, updateUser, createUser,
+  saveBinanceKeys, updateUserTradingConfig, getUserStats,
+  saveTrade, closeTrade, getTrade,
+  getOpenTrades, getOpenTradesForUser, getAllClosedTrades,
+  getTradeHistory, updateTradeCommission,
+  saveCommission, getUnpaidCommissions, getCommissionsByPeriod,
+  saveSubscription, getPendingSubscriptions, approveSubscription,
+  saveWithdrawal, updateWithdrawal, getPendingWithdrawals,
+  saveReferral, getAffiliateStats, updateAffiliateStats,
+  getTournamentRankings, saveTournamentEntry,
+  getGlobalSettings, updateGlobalSettings,
+};
