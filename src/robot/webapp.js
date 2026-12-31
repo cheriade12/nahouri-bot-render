@@ -6,9 +6,13 @@ const db = require('../storage/database');
 const store = require('./store');
 const core = require('./core');
 const engine = require('./engine');
+const keys = require('./keys');
+const exchange = require('./exchange');
 
 const router = express.Router();
 const BASES = ['https://data-api.binance.vision', 'https://api.binance.com'];
+const MODES = ['testnet', 'live'];
+const userError = (message) => Object.assign(new Error(message), { user: true });
 
 function telegramId(req) {
   const params = new URLSearchParams(req.get('x-init-data') || '');
@@ -25,13 +29,13 @@ function telegramId(req) {
 const secured = (fn) => async (req, res) => {
   try {
     const id = telegramId(req);
-    if (!id) return res.status(401).json({ error: 'unauthorized' });
+    if (!id) return res.status(401).json({ error: 'Session expirée, rouvre l’application.' });
     const user = await db.getUser(id, { includeSecrets: false });
-    if (!user || user.isBlocked) return res.status(403).json({ error: 'forbidden' });
-    res.set('Cache-Control', 'no-store').json(await fn(id));
+    if (!user || user.isBlocked) return res.status(403).json({ error: 'Accès refusé.' });
+    res.set('Cache-Control', 'no-store').json(await fn(id, req));
   } catch (e) {
     logger.error(`[App] ${e.message}`);
-    res.status(500).json({ error: 'internal' });
+    res.status(e.user ? 400 : 500).json({ error: e.user ? e.message : 'Erreur serveur.' });
   }
 };
 
@@ -51,7 +55,7 @@ router.get('/api/robot', secured(async (id) => {
   const data = await candles(symbol);
   if (!r) return { symbol, candles: data, robot: null, trades: [] };
   const s = r.state, p = core.PROFILES[r.profile], strategy = s.strategy || 'dca';
-  const price = data[data.length - 1].close, value = core.equity(s, price);
+  const value = core.equity(s, data[data.length - 1].close);
   const lines = [];
   if (s.qty) {
     const avg = s.cost / s.qty;
@@ -63,22 +67,52 @@ router.get('/api/robot', secured(async (id) => {
     reason: t.reason, pnl: t.pnl === null ? null : Number(t.pnl),
   }));
   return { symbol, candles: data, trades, robot: {
-    running: r.running, label: `${core.STRATEGIES[strategy]} · ${p.label}`, value, lines,
+    running: r.running, mode: s.mode === 'testnet' ? 'TESTNET' : 'SIMULATION',
+    label: `${core.STRATEGIES[strategy]} · ${p.label}`, value, lines,
     perf: (value / s.capital - 1) * 100, invested: s.cost,
   } };
 }));
 
 router.post('/api/stop', secured(async (id) => ({ result: await engine.emergencyStop(id) })));
 
+router.get('/api/account', secured(async (id) => {
+  const accounts = [];
+  for (const mode of MODES) {
+    const creds = await keys.get(id, mode);
+    if (!creds) continue;
+    try { accounts.push({ mode, balances: await exchange.balances(mode, creds) }); }
+    catch (e) { accounts.push({ mode, error: e.message }); }
+  }
+  return { accounts };
+}));
+
+router.post('/api/keys', express.json({ limit: '2kb' }), secured(async (id, req) => {
+  const { mode, key, secret } = req.body || {};
+  const format = /^[A-Za-z0-9]{40,80}$/;
+  if (!MODES.includes(mode) || !format.test(key || '') || !format.test(secret || '')) throw userError('Format de clé invalide.');
+  const creds = { key, secret };
+  try {
+    if (mode === 'live') await exchange.checkLiveKey(creds);
+    await exchange.balances(mode, creds);
+  } catch (e) { throw userError(e.message); }
+  await keys.save(id, mode, key, secret);
+  await db.updateUser(id, { binanceConnected: true });
+  return { ok: true };
+}));
+
 const PAGE = `<!doctype html><html lang="fr"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<style>body{margin:0;background:#0d0d14;color:#eee;font-family:sans-serif}header,#list{padding:10px}
-#chart{height:52vh}b{font-size:22px}button{width:100%;padding:14px;background:#c62828;color:#fff;border:0;font-size:16px}
-#list div{padding:6px 0;border-bottom:1px solid #222;font-size:13px}</style>
+<style>body{margin:0;background:#0d0d14;color:#eee;font-family:sans-serif}header,#list,section{padding:10px}
+#chart{height:48vh}b{font-size:22px}button,input,select{box-sizing:border-box;width:100%;padding:12px;margin:4px 0;font-size:15px;border:0}
+button{background:#1565c0;color:#fff}#stop{background:#c62828}#list div,#account div{padding:6px 0;border-bottom:1px solid #222;font-size:13px}</style>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
 </head><body><header><div id="title">Chargement…</div><b id="value"></b> <span id="perf"></span><div id="state"></div></header>
 <div id="chart"></div><button id="stop" hidden>Arrêt d’urgence</button><div id="list"></div>
+<section><h3>Mon Binance</h3><div id="account"></div>
+<select id="mode"><option value="testnet">Testnet (argent fictif)</option><option value="live">Compte réel (solde en lecture)</option></select>
+<input id="key" placeholder="Clé API" autocomplete="off"><input id="secret" type="password" placeholder="Clé secrète" autocomplete="off">
+<button id="save">Connecter</button><div id="msg"></div></section>
 <script src="/app/app.js"></script></body></html>`;
 
 const SCRIPT = `
@@ -90,10 +124,14 @@ const chart = LightweightCharts.createChart($('chart'), { autoSize: true,
 const series = chart.addCandlestickSeries();
 let lines = [];
 const sign = (n) => (n >= 0 ? '+' : '') + n.toFixed(2);
-async function call(url, method) {
-  const r = await fetch(url, { method: method || 'GET', headers: { 'X-Init-Data': tg.initData } });
-  if (!r.ok) throw new Error(r.status);
-  return r.json();
+const line = (text) => { const d = document.createElement('div'); d.textContent = text; return d; };
+async function call(url, method, body) {
+  const headers = { 'X-Init-Data': tg.initData };
+  if (body) headers['Content-Type'] = 'application/json';
+  const r = await fetch(url, { method: method || 'GET', headers, body: body && JSON.stringify(body) });
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error || r.status);
+  return data;
 }
 async function refresh() {
   try {
@@ -107,21 +145,31 @@ async function refresh() {
     lines.forEach((l) => series.removePriceLine(l));
     const r = d.robot;
     lines = r ? r.lines.map((l) => series.createPriceLine(l)) : [];
-    $('title').textContent = 'SIMULATION · ' + d.symbol + '/USDT' + (r ? ' · ' + r.label : '');
+    $('title').textContent = (r ? r.mode + ' · ' : '') + d.symbol + '/USDT' + (r ? ' · ' + r.label : '');
     $('value').textContent = r ? r.value.toFixed(2) + ' USDT' : '';
     $('perf').textContent = r ? sign(r.perf) + ' %' : '';
     $('perf').style.color = r && r.perf < 0 ? '#ff5252' : '#00e676';
     $('state').textContent = r ? (r.running ? '🟢 Actif' : '⚪ Arrêté') + ' · investi ' + r.invested.toFixed(2) + ' USDT' : 'Crée ton robot avec /robot';
     $('stop').hidden = !(r && r.running);
-    $('list').replaceChildren(...d.trades.map((t) => {
-      const row = document.createElement('div');
-      row.textContent = (t.side === 'buy' ? '🟢 Achat ' : '🔴 Vente ') + t.price + ' · ' + t.reason + (t.pnl === null ? '' : ' · ' + sign(t.pnl) + ' USDT');
-      return row;
-    }));
-  } catch (e) { $('state').textContent = 'Connexion impossible (' + e.message + ')'; }
+    $('list').replaceChildren(...d.trades.map((t) => line((t.side === 'buy' ? '🟢 Achat ' : '🔴 Vente ') + t.price + ' · ' + t.reason + (t.pnl === null ? '' : ' · ' + sign(t.pnl) + ' USDT'))));
+  } catch (e) { $('state').textContent = e.message; }
 }
+async function account() {
+  try {
+    const d = await call('/api/account');
+    $('account').replaceChildren(...d.accounts.map((a) => line((a.mode === 'testnet' ? 'Testnet : ' : 'Réel : ') +
+      (a.error || a.balances.map((b) => b.total + ' ' + b.asset).join(' · ') || 'solde vide'))));
+  } catch (e) { $('account').textContent = e.message; }
+}
+$('save').onclick = async () => {
+  $('msg').textContent = 'Vérification…';
+  try {
+    await call('/api/keys', 'POST', { mode: $('mode').value, key: $('key').value.trim(), secret: $('secret').value.trim() });
+    $('key').value = ''; $('secret').value = ''; $('msg').textContent = '✅ Connecté'; account();
+  } catch (e) { $('msg').textContent = e.message; }
+};
 $('stop').onclick = () => tg.showConfirm('Arrêter le robot ?', async (ok) => { if (ok) { await call('/api/stop', 'POST'); refresh(); } });
-refresh(); setInterval(refresh, 10000);
+refresh(); account(); setInterval(refresh, 10000);
 `;
 
 router.get('/app', (req, res) => {
